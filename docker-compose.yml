@@ -1,0 +1,88 @@
+# V.SEMI-PROJECT - separate stack, one tunnel, ID image check
+# Fresh, isolated copy: container names and volumes carry a "2" so this stack
+# can run next to the existing one without touching it.
+#
+# 1) cp .env.example .env   2) fill every CHANGE_ME   3) docker compose up -d
+#
+# Postgres runs db/migrations only on the FIRST boot of an empty volume:
+#   001, 002, 004, P3_delta_beyond_001-004.sql (alphabetical).
+# If the pgdata2 volume already exists they will NOT run again.
+
+services:
+  postgres:
+    image: postgres:14-alpine
+    container_name: vsemi2-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: banking_app
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - pgdata2:/var/lib/postgresql/data
+      - ./db/migrations:/docker-entrypoint-initdb.d:ro
+    # No "ports": the database is reachable only inside this stack.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d banking_app"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  n8n:
+    # Pinned to the version the workflow chain was tested on. Do not use :latest.
+    image: n8nio/n8n:2.49.5
+    container_name: vsemi2-n8n
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      # Local only. The public way in is the single cloudflared tunnel below.
+      - "127.0.0.1:5678:5678"
+    environment:
+      DB_TYPE: postgresdb
+      DB_POSTGRESDB_HOST: postgres
+      DB_POSTGRESDB_PORT: 5432
+      DB_POSTGRESDB_DATABASE: banking_app
+      DB_POSTGRESDB_USER: ${POSTGRES_USER}
+      DB_POSTGRESDB_PASSWORD: ${POSTGRES_PASSWORD}
+      # Public address n8n builds form and webhook links with (must end with /).
+      WEBHOOK_URL: ${WEBHOOK_URL}
+      GENERIC_TIMEZONE: ${GENERIC_TIMEZONE}
+      TZ: ${GENERIC_TIMEZONE}
+      # WF01 writes uploads under /files/uploads; nothing else is readable.
+      N8N_RESTRICT_FILE_ACCESS_TO: /files/uploads
+      N8N_DIAGNOSTICS_ENABLED: "false"
+      N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS: "true"
+    volumes:
+      - n8ndata2:/home/node/.n8n
+      - ./uploads:/files/uploads
+
+  cloudflared:
+    # The only public entry point. Quick tunnel: free, no account,
+    # but the host name changes every time this container restarts.
+    # For a permanent address see README_AR.md step 6 (named tunnel + token).
+    image: cloudflare/cloudflared:latest
+    container_name: vsemi2-cloudflared
+    restart: unless-stopped
+    depends_on:
+      - n8n
+    command: tunnel --no-autoupdate --url http://n8n:5678
+
+  idcheck:
+    # ID image plausibility check (not identity verification, no OCR).
+    build: ./idcheck
+    container_name: vsemi2-idcheck
+    restart: unless-stopped
+    environment:
+      IDCHECK_UPLOAD_ROOT: /files/uploads
+      IDCHECK_MIN_SCORE: "0.60"
+      IDCHECK_REVIEW_SCORE: "0.40"
+      # "1" also requires a barcode band on the back image (stricter, real-card layout).
+      IDCHECK_STRICT_BACK_BARCODE: "0"
+    volumes:
+      - ./uploads:/files/uploads:ro
+    # No "ports": only n8n reaches it, over the internal network.
+
+volumes:
+  pgdata2:
+  n8ndata2:
